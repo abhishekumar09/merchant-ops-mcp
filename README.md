@@ -1,8 +1,92 @@
 # merchant-ops-mcp
 
+[![ci](https://github.com/abhishekumar09/merchant-ops-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/abhishekumar09/merchant-ops-mcp/actions/workflows/ci.yml)
+
 A **Model Context Protocol (MCP) server** built with **Java 21, Spring Boot 3.5 and Spring AI 1.1**. It gives AI agents (Claude, Cursor, any MCP client) safe, tool-calling access to a merchant's payment operations.
 
 An agent connected to it can answer *"What did I settle yesterday?"* or act on *"Refund ₹999 on TXN-1004, the customer returned it"* by calling typed tools. The server enforces the rules that keep money safe.
+
+## The problem this solves
+
+Businesses want AI assistants that can **act**, not just chat: check a payment, explain a settlement, issue a refund. Giving an AI model access to payment systems is risky:
+
+- The model can be **tricked** (prompt injection) into touching another merchant's data.
+- Agents **retry** when a call times out, which could refund the same order twice.
+- A model can send **wrong amounts** or call actions it shouldn't.
+
+This project shows how to expose payment operations to AI agents through the open **MCP** standard, with the server (not the model) enforcing identity, permissions and money rules.
+
+## What is MCP?
+
+The [Model Context Protocol](https://modelcontextprotocol.io) is an open standard for connecting AI applications to tools and data. It works like "USB-C for AI": you build a tool server once, and any MCP-compatible client (Claude Desktop, Claude Code, Cursor, custom agents) can discover and call its tools.
+
+- **Host:** the AI app the user talks to (for example Claude).
+- **Client:** the connection inside the host, one per server.
+- **Server:** exposes tools. **This project is an MCP server.**
+- Messages are JSON-RPC 2.0 over **Streamable HTTP**, the standard transport for remote servers.
+
+## Architecture
+
+```
+  Merchant: "Refund ₹999 on TXN-1004, item returned"
+        │
+        ▼
+  ┌──────────────┐   tools/call initiate_refund    ┌────────────────────────────────────┐
+  │  AI host     │  POST /mcp  (JSON-RPC)          │  merchant-ops-mcp (Spring Boot)    │
+  │  (Claude,    │ ──────────────────────────────▶ │                                    │
+  │  Cursor,     │  Authorization: Bearer <JWT>    │  1. SecurityConfig                 │
+  │  any agent)  │                                 │     verify JWT: signature, expiry, │
+  │              │ ◀────────────────────────────── │     issuer, audience  (else 401)   │
+  └──────────────┘   result or tool error          │  2. Spring AI MCP server           │
+                                                   │     routes to the @Tool method     │
+                                                   │  3. MerchantOpsTools               │
+                                                   │     check scope, read merchant_id  │
+                                                   │     from the token (not the model) │
+                                                   │  4. PaymentStore                   │
+                                                   │     ownership, refund limits,      │
+                                                   │     idempotency                    │
+                                                   └────────────────────────────────────┘
+```
+
+## How a refund request flows
+
+1. The user asks the AI to refund an order. The model decides to call `initiate_refund` with `transactionId`, `amountPaise`, `idempotencyKey` and `reason`.
+2. The host sends the call to `POST /mcp` with the merchant's **Bearer token**.
+3. **Spring Security** validates the JWT. A missing, expired, forged or wrong-audience token gets **401**, and the tool is never reached.
+4. The tool checks the token has the **`mcp:refund` scope**, and reads **`merchant_id` from the token**. The model can't choose which merchant it acts for.
+5. **PaymentStore** applies the money rules:
+   - the transaction must belong to this merchant (otherwise "not found");
+   - only captured or partly refunded payments can be refunded;
+   - the amount must be > 0 and ≤ the remaining refundable amount;
+   - **same idempotency key + same request returns the original refund**, so retries never pay twice.
+6. The result goes back to the model as JSON. Rule violations come back as readable **tool errors** the model can explain to the user.
+
+## Example conversation (Claude Code)
+
+> **Merchant:** What did I settle on 15 December?
+> **Claude** → calls `settlement_summary(date="2026-12-15")`
+> **Claude:** You captured 2 payments for ₹13,999.00 gross. No refunds, so net is ₹13,999.00. 1 payment failed.
+>
+> **Merchant:** Refund ₹999 on TXN-1004, the customer returned it.
+> **Claude** → calls `initiate_refund(transactionId="TXN-1004", amountPaise=99900, idempotencyKey="txn-1004-return-1", reason="Item returned")`
+> **Claude:** Done. Refund RFD-… for ₹999.00 created. TXN-1004 is now partially refunded.
+
+With a **read-only token**, the same refund request comes back as "Token lacks scope mcp:refund", and no money moves.
+
+## Project structure
+
+```
+src/main/java/io/github/abhishekumar09/merchantops/
+├── MerchantOpsMcpApplication.java  App entry point; registers the @Tool methods as MCP tools
+├── MerchantOpsTools.java           The 4 MCP tools + scope check + merchant from token
+├── PaymentStore.java               In-memory ledger with demo data; refund rules and idempotency
+├── SecurityConfig.java             OAuth 2.0 resource server: JWT signature, issuer, audience
+└── DevTokens.java                  dev profile only: prints ready-made test tokens at startup
+src/main/resources/application.yml  MCP server settings and JWT config (from environment variables)
+src/test/java/.../PaymentStoreTest.java          Unit tests for the refund rules
+src/test/java/.../McpServerIntegrationTest.java  End-to-end tests with the official MCP Java client
+.github/workflows/ci.yml            GitHub Actions: runs all tests on every push
+```
 
 ## Tools
 
