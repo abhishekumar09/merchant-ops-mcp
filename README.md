@@ -1,0 +1,72 @@
+# merchant-ops-mcp
+
+A **Model Context Protocol (MCP) server** built with **Java 21, Spring Boot 3.5 and Spring AI 1.1**. It gives AI agents (Claude, Cursor, any MCP client) safe, tool-calling access to a merchant's payment operations.
+
+An agent connected to it can answer *"What did I settle yesterday?"* or act on *"Refund ₹999 on TXN-1004, the customer returned it"* by calling typed tools. The server enforces the rules that keep money safe.
+
+## Tools
+
+| Tool | Scope | What it does |
+|---|---|---|
+| `get_transaction` | `mcp:read` | Fetch one transaction |
+| `search_transactions` | `mcp:read` | List transactions, newest first, optional status filter (max 50) |
+| `settlement_summary` | `mcp:read` | Gross, refunded and net for an IST calendar day |
+| `initiate_refund` | `mcp:refund` | Full or partial refund, **idempotent** |
+
+Amounts are integers in **paise**, so there is no floating-point money.
+
+## Design decisions
+
+- **Streamable HTTP transport** (`POST /mcp`), the current MCP remote transport, through `spring-ai-starter-mcp-server-webmvc`. Tools are plain `@Tool` methods that Spring AI exposes over MCP.
+- **OAuth 2.0 resource server with JWT.** Every request needs a Bearer token. Signature, expiry, **issuer** and **audience** are all validated, so a token issued for a different API is rejected.
+- **Scopes per tool.** A read-only token can query but cannot refund.
+- **Merchant isolation that agents can't bypass.** The merchant ID comes from the verified `merchant_id` claim and is never a tool argument. A prompt-injected agent cannot read or refund another merchant's payments; their IDs simply return "not found".
+- **Idempotent refunds.** Agents retry. Retrying with the same `idempotencyKey` returns the original refund instead of paying out twice, and reusing the key for a *different* refund is rejected. Over-refunds and refunds on failed payments are blocked.
+- **Agent-friendly errors.** Validation and permission failures come back as MCP tool errors (`isError: true`) with a readable message the model can act on.
+- **12-factor config.** The JWT secret, issuer and audience come from environment variables.
+
+The ledger is in memory and seeded with demo data, so the project runs with zero setup. The next step to production is PostgreSQL with a unique `(merchant_id, idempotency_key)` constraint, plus an external authorization server issuing RS256 tokens.
+
+## Run it
+
+Requires JDK 21.
+
+```bash
+./gradlew bootRun --args='--spring.profiles.active=dev'
+```
+
+The `dev` profile uses a built-in secret and prints two ready-made tokens at startup:
+- `M-PINE-01` with `mcp:read mcp:refund`
+- `M-CAFE-02` with `mcp:read` only
+
+Outside `dev`, set `MCP_JWT_SECRET` (at least 32 bytes). `MCP_JWT_ISSUER` and `MCP_JWT_AUDIENCE` are optional.
+
+### Connect Claude Code
+
+```bash
+claude mcp add --transport http merchant-ops http://localhost:8080/mcp \
+  --header "Authorization: Bearer <token printed at startup>"
+```
+
+Then ask: *"Show my settlement for 2026-12-15, then refund ₹999 on TXN-1004 because the item was returned."*
+
+### Or use MCP Inspector
+
+```bash
+npx @modelcontextprotocol/inspector
+```
+
+Choose transport **Streamable HTTP**, URL `http://localhost:8080/mcp`, and add the `Authorization: Bearer …` header.
+
+## Tests
+
+```bash
+./gradlew test
+```
+
+- `PaymentStoreTest`: refund rules (idempotent retry, key reuse, over-refund, failed payments, cross-merchant access).
+- `McpServerIntegrationTest`: starts the server and drives it with the **official MCP Java client** over Streamable HTTP. It covers tool discovery, merchant isolation, scope enforcement, idempotent refunds, and rejection of missing tokens and tokens with the wrong audience.
+
+## Stack
+
+Java 21 · Spring Boot 3.5 · Spring AI 1.1 (MCP server) · MCP Java SDK · Spring Security OAuth 2.0 Resource Server · Nimbus JOSE JWT · JUnit 5 · AssertJ · Gradle

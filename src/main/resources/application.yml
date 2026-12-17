@@ -1,0 +1,30 @@
+spring:
+  application:
+    name: merchant-ops-mcp
+  ai:
+    mcp:
+      server:
+        name: merchant-ops-mcp
+        version: 0.1.0
+        type: SYNC
+        protocol: STREAMABLE   # MCP Streamable HTTP, served at /mcp
+        instructions: >
+          Payment operations for one merchant. The merchant is taken from the caller's token.
+          Amounts are integers in paise (1 INR = 100 paise). Always pass a fresh idempotencyKey
+          per refund intent and reuse it when retrying the same refund.
+
+merchant-ops:
+  jwt:
+    # 12-factor: config from the environment. Must be at least 32 bytes (HS256).
+    secret: ${MCP_JWT_SECRET}
+    issuer: ${MCP_JWT_ISSUER:merchant-ops-auth}
+    audience: ${MCP_JWT_AUDIENCE:merchant-ops-mcp}
+
+---
+spring:
+  config:
+    activate:
+      on-profile: dev
+merchant-ops:
+  jwt:
+    secret: ${MCP_JWT_SECRET:dev-only-secret-change-me-0123456789abcdef}
